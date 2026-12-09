@@ -639,11 +639,14 @@ class UmbpPoolMemory(KVPoolMemory):
         ratio: float,
         part: int = 0,
         num_parts: int = 1,
+        device_offset: int = 0,
     ):
         self._client = client
         self.pool_id = pool_id
         self.group = group
         self.ratio = ratio
+        # Where this process's first device stands in the UMBP server's list.
+        self.device_offset = device_offset
         # Which of the pool's buffers this runner's is (its TP rank), of how
         # many. One part: the rank has a single runner.
         self.part = part
@@ -775,7 +778,8 @@ class UmbpPoolMemory(KVPoolMemory):
             )
         allocation = hip_ipc.get_allocation_base(base)
         handle = hip_ipc.get_ipc_handle(allocation)
-        device = buf.device.index if buf.device.index is not None else 0
+        index = buf.device.index if buf.device.index is not None else 0
+        device = index + self.device_offset
         whole = self.num_parts == 1
         part = {} if whole else {"part": self.part, "num_parts": self.num_parts}
         self._client.attach(
@@ -841,7 +845,13 @@ def make_umbp_pool_memory(
     pool_id = pool_id_for(config, settings)
     group = share_group_for(config, settings)
     return UmbpPoolMemory(
-        client, pool_id, group, settings.share_ratio, part=rank, num_parts=parts
+        client,
+        pool_id,
+        group,
+        settings.share_ratio,
+        part=rank,
+        num_parts=parts,
+        device_offset=settings.device_offset,
     )
 
 
