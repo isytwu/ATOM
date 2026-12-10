@@ -149,6 +149,24 @@ def _open(client, pool_id: str, parts: int) -> int:
             time.sleep(0.2)
 
 
+# What MORI's L1 client raises when a call fails: the server is gone, or busy
+# past the client's 120 s deadline, as when its copies starve beside the
+# engines' kernels and an allocate waits on a write at eviction.
+_RPC_FAILED = "UMBP L1 RPC failed"
+# How many times in all `pop` asks UMBP for a block when the call fails so.
+_ALLOCATE_ATTEMPTS = 3
+
+
+def _rpc_failed(exc: BaseException) -> bool:
+    return isinstance(exc, RuntimeError) and str(exc).startswith(_RPC_FAILED)
+
+
+class _AllocateFailed(RuntimeError):
+    """An `allocate` call failed (`_rpc_failed`). Kept apart from a failed
+    `apply`, whose transitions UMBP may or may not have taken: only a grant
+    is safe to give up or ask for again."""
+
+
 def _key(h: int) -> bytes:
     return h.to_bytes(_KEY_BYTES, "little")
 
@@ -218,6 +236,10 @@ class UmbpL1Pool(KVBlockPool):
         self.blocks_fetched = 0
         self.bytes_fetched = 0
         self.fetch_seconds = 0.0
+        # Calls UMBP failed that this pool gave up or asked again
+        # (`_rpc_failed`), and when one was last logged.
+        self.rpc_failures = 0
+        self._rpc_logged = float("-inf")
         # owner -> (future, block ids, hashes, tokens_of, start) of a copy
         # into held blocks (`fetch_async`).
         self._fetches: dict = {}
@@ -364,6 +386,20 @@ class UmbpL1Pool(KVBlockPool):
         self._client.apply(self.pool_id, kinds, slots, keys, time.monotonic_ns())
 
     # ---------------------------- allocation ------------------------------- #
+    def _rpc_failure(self, what: str, exc: BaseException) -> None:
+        """Count a call UMBP failed; log one at most every 30 s."""
+        self.rpc_failures += 1
+        now = time.monotonic()
+        if now - self._rpc_logged >= 30:
+            self._rpc_logged = now
+            logger.warning(
+                "UMBP pool %s: %s failed (%s); %d such failures so far",
+                self.pool_id,
+                what,
+                exc,
+                self.rpc_failures,
+            )
+
     def _refill(self, need: int) -> bool:
         """Get blocks from UMBP: `need` of them even if that evicts content,
         and up to a batch more as long as they cost nothing."""
@@ -373,9 +409,16 @@ class UmbpL1Pool(KVBlockPool):
         if need <= 0:
             return False
         self.flush()
-        slots, evicted = self._client.allocate(
-            self.pool_id, min(max(need, self._grant_batch), available), need
-        )
+        try:
+            slots, evicted = self._client.allocate(
+                self.pool_id, min(max(need, self._grant_batch), available), need
+            )
+        except RuntimeError as exc:
+            if not _rpc_failed(exc):
+                raise
+            # Should UMBP have granted after all, those slots stay held there
+            # unused: capacity lost, not content, as this pool never writes them.
+            raise _AllocateFailed(str(exc)) from exc
         gone = [h for h in map(self._forget, slots) if h != -1]
         self._check_evicted(gone, evicted)
         self._stash.extend(slots)
@@ -384,10 +427,26 @@ class UmbpL1Pool(KVBlockPool):
     def prepare(self, count: int) -> None:
         short = count - len(self._stash)
         if short > 0:
-            self._refill(short)
+            try:
+                self._refill(short)
+            except _AllocateFailed as exc:
+                # Asked ahead of need: `pop` asks again for what it then lacks.
+                self._rpc_failure("allocate ahead", exc)
+
+    def _refill_needed(self, need: int) -> bool:
+        """`_refill` for blocks the caller cannot do without: a failed grant
+        is asked for again, `_ALLOCATE_ATTEMPTS` times in all."""
+        for attempt in range(1, _ALLOCATE_ATTEMPTS + 1):
+            try:
+                return self._refill(need)
+            except _AllocateFailed as exc:
+                if attempt == _ALLOCATE_ATTEMPTS:
+                    raise
+                self._rpc_failure("allocate", exc)
+        return False
 
     def pop(self) -> int:
-        if not self._stash and not self._refill(1):
+        if not self._stash and not self._refill_needed(1):
             raise AssertionError("No free blocks available")
         block_id = self._stash.popleft()
         self._granted.add(block_id)
@@ -529,7 +588,14 @@ class UmbpL1Pool(KVBlockPool):
         if not hashes:
             return False
         keys = [_key(h) for h in hashes]
-        *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        try:
+            *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        except RuntimeError as exc:
+            if not _rpc_failed(exc):
+                raise
+            # A copy only saves a recompute: without UMBP, compute the prefix.
+            self._rpc_failure("fetch probe", exc)
+            return False
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
         if n <= 0:

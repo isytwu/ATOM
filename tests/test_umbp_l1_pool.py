@@ -27,6 +27,7 @@ from collections import OrderedDict
 import pytest
 from conftest import MockConfig
 
+from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.pool import UmbpL1Pool
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine.block_manager import BlockManager
@@ -295,6 +296,30 @@ class _Spy:
         return call
 
 
+class _Failing:
+    """A client whose next `count` calls of `name` fail as MORI's do when the
+    server is gone or busy past the call's deadline."""
+
+    def __init__(
+        self, client, name, count, message="UMBP L1 RPC failed: Deadline Exceeded"
+    ):
+        self._client, self._name = client, name
+        self._left, self._message = count, message
+
+    def __getattr__(self, name):
+        method = getattr(self._client, name)
+        if name != self._name:
+            return method
+
+        def call(*args, **kwargs):
+            if self._left > 0:
+                self._left -= 1
+                raise RuntimeError(self._message)
+            return method(*args, **kwargs)
+
+        return call
+
+
 _next_device = iter(range(1 << 20))
 
 
@@ -492,6 +517,59 @@ class TestGrants:
         pool = make_pool(l1, "raw", 4)
         with pytest.raises(NotImplementedError):
             pool.reserve_units(1, "owner")
+
+
+class TestFailedCalls:
+    """A call UMBP fails, or answers past its deadline, ends the engine only
+    where giving up or asking again could leave the two views apart."""
+
+    def test_a_failed_probe_is_a_miss(self, l1):
+        a, b = make_pool(l1, "a", 8), make_pool(l1, "b", 8)
+        cache(a, [1, 2])
+        b._client = _Failing(b._client, "fetch", 1)
+        assert not b.fetch_async("s", [1, 2], lambda i: toks(i))
+        assert not b.fetch_pending("s") and b.num_used == 0
+        assert b.rpc_failures == 1
+
+    def test_a_failed_grant_for_a_copy_is_a_miss(self, l1):
+        a, b = make_pool(l1, "a", 8), make_pool(l1, "b", 8)
+        cache(a, [1, 2])
+        b._client = _Failing(b._client, "allocate", 1)
+        assert not b.fetch_async("s", [1, 2], lambda i: toks(i))
+        assert not b.fetch_pending("s") and b.num_used == 0
+        assert b.rpc_failures == 1
+        b.allocate(b.pop())  # the next grant goes through
+
+    def test_pop_asks_again_after_failed_grants(self, l1):
+        pool = make_pool(l1, "retry", 4)
+        failures = umbp_pool._ALLOCATE_ATTEMPTS - 1
+        pool._client = _Failing(pool._client, "allocate", failures)
+        pool.allocate(pool.pop())
+        assert pool.num_used == 1
+        assert pool.rpc_failures == failures
+
+    def test_pop_gives_up_after_its_attempts(self, l1):
+        pool = make_pool(l1, "give_up", 4)
+        failures = umbp_pool._ALLOCATE_ATTEMPTS
+        pool._client = _Failing(pool._client, "allocate", failures)
+        with pytest.raises(RuntimeError, match="UMBP L1 RPC failed"):
+            pool.pop()
+
+    def test_a_failed_apply_still_raises(self, l1):
+        pool = make_pool(l1, "apply", 4, grant_batch=1)
+        block_id = pool.pop()
+        pool.allocate(block_id)
+        pool.publish(block_id, 1, toks(1))
+        pool.free(block_id)  # transitions UMBP has not been told yet
+        pool._client = _Failing(pool._client, "apply", 1)
+        with pytest.raises(RuntimeError, match="UMBP L1 RPC failed"):
+            pool.prepare(2)
+
+    def test_other_errors_still_raise(self, l1):
+        pool = make_pool(l1, "other", 4)
+        pool._client = _Failing(pool._client, "allocate", 1, message="something else")
+        with pytest.raises(RuntimeError, match="something else"):
+            pool.pop()
 
 
 class TestFetch:
