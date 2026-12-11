@@ -604,8 +604,10 @@ class UmbpL1Pool(KVBlockPool):
             n = min(n, len(self._stash))
         if n < len(keys):
             # Diagnostic: what limited the copy -- what the other pools hold of
-            # the chain (a leading run), or the room and granted blocks here.
-            logger.info(
+            # the chain (a leading run), or the room and granted blocks here
+            # (the latter is the one worth a line in a serving log).
+            logger.log(
+                logging.INFO if n < available else logging.DEBUG,
                 "UMBP pool %s: request %s asked for %d blocks, other pools hold "
                 "the first %d, room %d, stash %d: copying %d",
                 self.pool_id,

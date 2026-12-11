@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import heapq
 import itertools
 import logging
 import math
@@ -4172,7 +4173,7 @@ class Scheduler:
         # A budget for the copies (ATOM_POOL_COPY_BUDGET) implies it: the probe
         # asks for every waiting request, whatever the pool can keep.
         bm.copies_suppressed = (
-            not envs.ATOM_POOL_ORDER_PROBE_COPIES or envs.ATOM_POOL_COPY_BUDGET > 0
+            not envs.ATOM_POOL_ORDER_PROBE_COPIES or bm.shared_copy_budget > 0
         )
         try:
             ordered = [seq for _, seq in sorted(enumerate(self.waiting), key=key)]
@@ -5098,15 +5099,24 @@ class Scheduler:
     # copies in flight.
     _ARRIVING_MAX_TICKS = 8
 
-    def _early_copy_window(self):
-        """The waiting requests the early pool copy looks at: the first
-        `ATOM_POOL_EARLY_COPY_SCAN` of `waiting`, or with
-        `ATOM_POOL_EARLY_COPY_FIFO` the ones that arrived first."""
+    def _early_copy_window(self, wanted):
+        """The waiting requests the early pool copy looks at: those `wanted`
+        among the first `ATOM_POOL_EARLY_COPY_SCAN` of `waiting`, or with
+        `ATOM_POOL_EARLY_COPY_FIFO` that many of the `wanted` ones, the
+        earliest arrivals first. The latter looks past requests it has nothing
+        to do for: the oldest ones are the ones `cached_first` keeps waiting,
+        often with nothing to copy, and would otherwise fill the window."""
         if self._early_copy_fifo:
-            return sorted(self.waiting, key=lambda seq: seq.arrive_time)[
-                : self._early_copy_scan
-            ]
-        return itertools.islice(self.waiting, 0, self._early_copy_scan)
+            return heapq.nsmallest(
+                self._early_copy_scan,
+                (seq for seq in self.waiting if wanted(seq)),
+                key=lambda seq: seq.arrive_time,
+            )
+        return [
+            seq
+            for seq in itertools.islice(self.waiting, 0, self._early_copy_scan)
+            if wanted(seq)
+        ]
 
     def _early_copy_shared_prefixes(self) -> int:
         """Start copying in the prefixes other ranks' pools hold for waiting
@@ -5139,10 +5149,13 @@ class Scheduler:
         # ahead of them are admitted (or by admission itself).
         budget = bm.shared_copy_budget
         backlog = bm.shared_copy_backlog(self.waiting) if budget else 0
+        if budget and backlog >= budget:
+            return 0
         started = 0
-        for seq in self._early_copy_window():
-            if seq.status != SequenceStatus.WAITING:
-                continue
+        for seq in self._early_copy_window(
+            lambda seq: seq.status == SequenceStatus.WAITING
+            and not bm.shared_prefix_asked(seq)
+        ):
             if budget and backlog >= budget:
                 break
             if bm.start_shared_prefix_copy(seq):
@@ -5184,13 +5197,11 @@ class Scheduler:
         if not self.waiting or not bm.copies_shared_prefixes:
             return 0
         return self._wait_in_pass(
-            [
-                seq
-                for seq in self._early_copy_window()
-                if seq.status == SequenceStatus.WAITING
+            self._early_copy_window(
+                lambda seq: seq.status == SequenceStatus.WAITING
                 and seq.id not in waited
                 and bm.shared_prefix_in_flight(seq)
-            ]
+            )
         )
 
     def _land_copy_in_pass(self, seq: Sequence) -> bool:

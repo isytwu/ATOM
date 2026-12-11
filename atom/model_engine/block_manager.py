@@ -336,6 +336,11 @@ class BlockManager:
         )
         self._shared_prefix_reask_s = envs.ATOM_POOL_COPY_REASK_S
         self.shared_prefix_reasks = 0
+        # Asks in a row that started no copy for a sequence: each doubles how
+        # long admission waits before the next (`rearm_shared_prefix`).
+        self._shared_prefix_idle_asks: WeakKeyDictionary[Sequence, int] = (
+            WeakKeyDictionary()
+        )
         # Set by the scheduler around a probe that must start no copy
         # (ATOM_POOL_ORDER_PROBE_COPIES=0): the walk then only reads the index.
         self.copies_suppressed = False
@@ -1683,6 +1688,9 @@ class BlockManager:
         self._fetch_shared_prefix(seq)
         return self.kv.fetch_pending(seq.id)
 
+    # How many times the wait before the next ask doubles at most.
+    _REASK_BACKOFF_DOUBLINGS = 5
+
     def rearm_shared_prefix(self, seq: Sequence) -> bool:
         """Let admission ask for `seq`'s prefix again (ATOM_POOL_COPY_REASK_S).
 
@@ -1694,6 +1702,11 @@ class BlockManager:
         or longer, with no copy in flight, the next ask goes through again. It
         copies only what is missing locally and holds the request like the
         first. True when re-armed.
+
+        An ask costs a call to the pool's server on the scheduler's thread,
+        and a request the other pools hold nothing of is popped by Phase 2
+        again and again while it cannot be admitted: every ask in a row that
+        started no copy doubles the wait before the next.
         """
         if (
             self._shared_prefix_reask_s <= 0
@@ -1702,10 +1715,19 @@ class BlockManager:
         ):
             return False
         waited = monotonic() - self._shared_prefix_asked_at.get(seq, inf)
-        if waited < self._shared_prefix_reask_s:
+        # Asks in a row, the last one included, that started no copy.
+        idle = (
+            0
+            if self._shared_prefix_blocks.get(seq)
+            else self._shared_prefix_idle_asks.get(seq, 0) + 1
+        )
+        if waited < self._shared_prefix_reask_s * (
+            1 << min(max(idle - 1, 0), self._REASK_BACKOFF_DOUBLINGS)
+        ):
             return False
         del self._shared_prefix_asked[seq]
         self._shared_prefix_blocks.pop(seq, None)
+        self._shared_prefix_idle_asks[seq] = idle
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "
@@ -1731,6 +1753,11 @@ class BlockManager:
         # One holding blocks was admitted before (preempted, or parked for a
         # receive): its copy is in its block table, not among the free blocks.
         return sum(blocks.get(seq, 0) for seq in waiting if not seq.block_table)
+
+    def shared_prefix_asked(self, seq: Sequence) -> bool:
+        """Whether `seq`'s prefix was asked for and not re-armed since: an
+        early copy of it starts nothing (`start_shared_prefix_copy`)."""
+        return self._shared_prefix_asked.get(seq) == seq.cache_seed
 
     def shared_copy_blocks(self, seq: Sequence) -> int:
         """Blocks `seq`'s last copy was given (0: none started)."""

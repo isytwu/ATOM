@@ -496,6 +496,15 @@ class TestDecodeEngine:
         assert prefill.can_allocate(nxt) == 6
         # Re-armed once an ask: the second call finds a fresh ask.
         assert not prefill.rearm_shared_prefix(nxt)
+        # That ask and the one after copied nothing: each doubles the wait.
+        prefill._shared_prefix_asked_at[nxt] -= 60
+        assert prefill.rearm_shared_prefix(nxt)
+        assert not prefill.shared_prefix_pending(nxt)
+        prefill._shared_prefix_asked_at[nxt] -= 60
+        assert not prefill.rearm_shared_prefix(nxt)
+        prefill._shared_prefix_asked_at[nxt] -= 60
+        assert prefill.rearm_shared_prefix(nxt)
+        assert prefill.shared_prefix_reasks == 3
 
     def test_preempted_after_its_receive_it_prefills_from_the_pool(
         self, decode, received

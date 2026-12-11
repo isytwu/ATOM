@@ -561,3 +561,61 @@ def test_budget_keeps_the_ordering_probe_from_starting_copies(
     sched._order_waiting(0.0)
 
     assert seen == [True, True, True] and bm.copies_suppressed is False
+
+
+# -- ATOM_POOL_EARLY_COPY_FIFO / _SCAN: which waiting requests are looked at --
+
+
+def _asked_by_the_block_manager(monkeypatch, sched, pool):
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_asked", lambda seq: seq.id in pool.asked
+    )
+
+
+def test_window_is_the_head_of_the_queue_by_default(monkeypatch, seq_factory):
+    sched, _, pool, seqs = _make(
+        monkeypatch, seq_factory, n=4, ATOM_POOL_EARLY_COPY_SCAN=2
+    )
+    sched.waiting.reverse()
+
+    assert sched._early_copy_shared_prefixes() == 2
+    assert pool.asked == [seqs[3].id, seqs[2].id]
+    # The two at the head were asked: nothing is started past them.
+    assert sched._early_copy_shared_prefixes() == 0
+
+
+def test_fifo_window_is_the_earliest_arrivals_wherever_they_queue(
+    monkeypatch, seq_factory
+):
+    sched, _, pool, seqs = _make(
+        monkeypatch,
+        seq_factory,
+        n=4,
+        ATOM_POOL_EARLY_COPY_SCAN=2,
+        ATOM_POOL_EARLY_COPY_FIFO=1,
+    )
+    for i, seq in enumerate(seqs):
+        seq.arrive_time = float(i)
+    sched.waiting.reverse()
+
+    assert sched._early_copy_shared_prefixes() == 2
+    assert pool.asked == [seqs[0].id, seqs[1].id]
+
+
+def test_fifo_window_looks_past_the_requests_already_asked(monkeypatch, seq_factory):
+    sched, _, pool, seqs = _make(
+        monkeypatch,
+        seq_factory,
+        n=4,
+        ATOM_POOL_EARLY_COPY_SCAN=2,
+        ATOM_POOL_EARLY_COPY_FIFO=1,
+    )
+    _asked_by_the_block_manager(monkeypatch, sched, pool)
+    for i, seq in enumerate(seqs):
+        seq.arrive_time = float(i)
+    sched._early_copy_shared_prefixes()
+
+    # The two oldest stay waiting with their ask behind them (nothing to copy,
+    # or copied): the next two are not kept from theirs.
+    assert sched._early_copy_shared_prefixes() == 2
+    assert pool.asked == [seq.id for seq in seqs]
