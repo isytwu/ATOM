@@ -14,6 +14,7 @@ with a running local request holding the shared prefix.
 """
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from aiter_stub import atom_under_stubs, stubbed_aiter
@@ -292,18 +293,53 @@ def test_a_receive_whose_private_pages_do_not_fit_waits(monkeypatch, mc, chunked
 
 
 # ---------------------------------------------------------------------------
-# MoRI-IO writes every block
+# MoRI-IO: a read writes every block, an incremental push keeps the held prefix
 # ---------------------------------------------------------------------------
 
 
-def test_a_moriio_receive_keeps_no_prefix():
+def test_which_prefix_a_moriio_receive_keeps():
     # Its import chain reaches `triton` (disaggregation/utils.py): load it
     # against the stand-ins so the CPU job runs this too.
     with atom_under_stubs() as load:
         moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
-    offset = moriio.MoRIIOConnectorScheduler.pd_receive_block_offset
-    receive = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
-    assert offset(SimpleNamespace(is_producer=False), receive, 17, 12) == 0
-    assert offset(SimpleNamespace(is_producer=True), receive, 17, 12) is None
-    receive.kv_transfer_params["do_remote_prefill"] = False
-    assert offset(SimpleNamespace(is_producer=False), receive, 17, 12) is None
+    cls = moriio.MoRIIOConnectorScheduler
+
+    def connector(is_producer=False, mode="write"):
+        c = SimpleNamespace(is_producer=is_producer, transfer_mode=mode)
+        c._skips_held_prefix = lambda seq: cls._skips_held_prefix(c, seq)
+        return c
+
+    def receive(stateful=False, source_blocks=17):
+        return SimpleNamespace(
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_block_ids": list(range(source_blocks)),
+            },
+            has_per_req_cache=stateful,
+        )
+
+    offset, rewrites = cls.pd_receive_block_offset, cls.receive_rewrites_prefix
+    flag = "ATOM_MORIIO_INCREMENTAL_PUSH"
+    # The flag off, or a read: every block is written, none stays shared.
+    with mock.patch.object(moriio.envs, flag, False):
+        assert offset(connector(), receive(), 17, 12) == 0
+        assert rewrites(connector(), receive())
+    with mock.patch.object(moriio.envs, flag, True):
+        assert offset(connector(mode="read"), receive(), 17, 12) == 0
+        assert rewrites(connector(mode="read"), receive())
+        # An incremental push skips the held prefix: it stays shared ...
+        assert offset(connector(), receive(), 17, 12) == 12
+        assert not rewrites(connector(), receive())
+        # ... but never the last block, never past the producer's table, and
+        # not for a model with per-request state.
+        assert offset(connector(), receive(), 17, 17) == 0
+        assert offset(connector(), receive(source_blocks=12), 17, 12) == 0
+        assert offset(connector(), receive(stateful=True), 17, 12) == 0
+        assert rewrites(connector(), receive(stateful=True))
+        # Not a receive: the producer, or a request prefilled here.
+        assert offset(connector(is_producer=True), receive(), 17, 12) is None
+        assert not rewrites(connector(is_producer=True), receive())
+        local = receive()
+        local.kv_transfer_params["do_remote_prefill"] = False
+        assert offset(connector(), local, 17, 12) is None
+        assert not rewrites(connector(), local)

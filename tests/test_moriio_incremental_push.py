@@ -356,6 +356,7 @@ def consumer_scheduler(stack, hash_block_size=128):
     sched = object.__new__(stack.conn.MoRIIOConnectorScheduler)
     sched.__dict__.update(
         is_producer=False,
+        transfer_mode="write",
         hash_block_size=hash_block_size,
         _reqs_need_recv={},
         request_id_to_transfer_id={},

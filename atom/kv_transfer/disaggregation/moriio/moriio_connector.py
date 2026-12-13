@@ -3782,6 +3782,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.pushes_from_worker_poll = (
             self.is_producer and not envs.ATOM_MORIIO_WRITE_THREAD
         )
+        # The consumer's mode, as its worker's (`MoRIIOConnector.transfer_mode`):
+        # only a push can leave out blocks (`_skips_held_prefix`).
+        self.transfer_mode = MoRIIOConnector._transfer_mode_from(kv_transfer_config)
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -3800,10 +3803,24 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
-    def receive_rewrites_prefix(self, seq) -> bool:
-        return not self.is_producer and bool(
-            (seq.kv_transfer_params or {}).get("do_remote_prefill")
+    def _skips_held_prefix(self, seq) -> bool:
+        """ATOM_MORIIO_INCREMENTAL_PUSH: whether this receive's push leaves
+        out the blocks this decode holds (`_local_prefix_blocks`,
+        `MoRIIOConnector._request_write`). A push only: a read moves every
+        block (`MoRIIOConnector._rejects_transfer_subset`). Not for a model
+        with per-request state."""
+        return (
+            not self.is_producer
+            and envs.ATOM_MORIIO_INCREMENTAL_PUSH
+            and self.transfer_mode == "write"
+            and not seq.has_per_req_cache
         )
+
+    def receive_rewrites_prefix(self, seq) -> bool:
+        params = seq.kv_transfer_params or {}
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return False
+        return not self._skips_held_prefix(seq)
 
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
@@ -3822,13 +3839,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         return 0, False
 
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
-        """A receive here writes every block from the first
-        (`_rejects_transfer_subset`), so none of the prefix `allocate` would
-        claim stays shared: the scheduler gives the receive private blocks."""
+        """The leading blocks a receive keeps shared: this decode's own
+        prefix hit where the push skips it (`_skips_held_prefix`), as far as
+        `MoRIIOConnector._request_write` skips -- never the last block, never
+        past the producer's table. Otherwise the receive writes every block
+        from the first (`_rejects_transfer_subset`) and gets private blocks."""
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
-        return 0
+        if not self._skips_held_prefix(seq):
+            return 0
+        if (
+            num_cached_blocks < 0
+            or num_cached_blocks >= num_blocks
+            or num_cached_blocks >= len(params.get("remote_block_ids") or [])
+        ):
+            return 0
+        return num_cached_blocks
 
     def supplies_state(self, seq: Sequence) -> bool:
         """A receive's producer writes each state slot whole (`_register_state`)."""
@@ -3937,11 +3964,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         them (`MoRIIOConnector._request_write`). As Mooncake's
         `num_computed_blocks`.
 
-        0 with the flag off, and for a model with per-request state: the
-        producer's state covers the whole prompt and a block-only delta does
-        not carry it.
+        0 where the receive keeps none of it (`_skips_held_prefix`): the flag
+        off, a read, or a model with per-request state.
         """
-        if not envs.ATOM_MORIIO_INCREMENTAL_PUSH or seq.has_per_req_cache:
+        if not self._skips_held_prefix(seq):
             return 0
         return int(seq.num_cached_tokens) // self.hash_block_size
 

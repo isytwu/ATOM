@@ -771,7 +771,7 @@ class TestPushThreadUnderPP:
             ),
             state_transfer_slots=0,
         )
-        envs = types.SimpleNamespace(ATOM_MORIIO_WRITE_THREAD=flag)
+        envs = types.SimpleNamespace(ATOM_MORIIO_WRITE_THREAD=flag, ATOM_MORIIO_MODE="")
         with (
             mock.patch.object(stack.conn, "envs", envs),
             mock.patch.object(stack.conn, "get_open_port", lambda: 1),
